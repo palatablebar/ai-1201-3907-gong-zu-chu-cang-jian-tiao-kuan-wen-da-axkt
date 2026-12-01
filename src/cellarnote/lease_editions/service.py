@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS stream (
 );
 CREATE TABLE IF NOT EXISTS content_cache (digest TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS stream_kind ON stream(kind, content);
-CREATE INDEX IF NOT EXISTS hold_key ON stream(json_extract(detail,'$.key')) WHERE kind='hold';
+CREATE INDEX IF NOT EXISTS hold_key ON stream(json_extract(detail,'$.key'),json_extract(detail,'$.revision')) WHERE kind='hold';
 '''
 
 
@@ -102,11 +102,20 @@ class Catalog:
         with self.database.begin() as stream:
             epoch, version = head(stream)
             body, parent, digest = content(stream, version)
+            # Holds are remembered per (clause key, revision), latest event wins for
+            # each pair. Resolution happens against the revision the restored edition
+            # actually carries, so rolling back cannot release an unfrozen revision
+            # and thawing one revision cannot release another.
             quarantine = {}
             for (event,) in stream.execute("SELECT detail FROM stream WHERE kind='hold' ORDER BY offset"):
                 row = json.loads(event)
-                quarantine[row.pop('key')] = row
-        return Snapshot(epoch, version, parent, digest, body['search'], body['rules'], quarantine, body['source'])
+                quarantine[(row.pop('key'), row.pop('revision'))] = row
+            holds = {}
+            for key, row in body['source'].items():
+                remembered = quarantine.get((key, row['revision']))
+                if remembered is not None:
+                    holds[key] = dict(remembered, revision=row['revision'])
+        return Snapshot(epoch, version, parent, digest, body['search'], body['rules'], holds, body['source'])
 
     def promote(self, body):
         change = parse_changes(mapping(body,'change set'))
@@ -149,9 +158,10 @@ class Catalog:
         holder = identifier(body.get('operator','desk'),'clerk')
         with self.database.begin(lock=True) as stream:
             _, now = verify(stream,body)
-            sql = "SELECT json_extract(detail,'$.revision') FROM stream WHERE kind='hold' AND json_extract(detail,'$.key')=? ORDER BY offset DESC LIMIT 1"
-            found = stream.execute(sql, (key,)).fetchone()
-            if found and found[0] >= revision:
+            sql = ("SELECT detail FROM stream WHERE kind='hold' AND json_extract(detail,'$.key')=? "
+                   "AND json_extract(detail,'$.revision')=? ORDER BY offset DESC LIMIT 1")
+            found = stream.execute(sql, (key, revision)).fetchone()
+            if found and json.loads(found[0])['blocked'] == blocked:
                 raise Conflict('STALE_HOLD')
             position = emit(stream,'hold',now,holder,record)
         return record | {'version':now,'epoch':position}

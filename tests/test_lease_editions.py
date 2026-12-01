@@ -56,6 +56,36 @@ class TestCatalog(Base):
         self.assertEqual(snapshot.rows['first']['revision'], 1)
         self.assertEqual(snapshot.version, restored['version'])
 
+    def test_thaw_of_one_revision_does_not_release_another(self):
+        self.publish()
+        self.desk.catalog.hold({'expected_epoch': 1, 'key': 'first', 'revision': 1,
+                                'blocked': True, 'reason': 'frozen rev1'})
+        self.desk.catalog.promote({'expected_epoch': 2, 'records': [SAMPLE | {'revision': 2}]})
+        self.desk.catalog.hold({'expected_epoch': 3, 'key': 'first', 'revision': 2,
+                                'blocked': False, 'reason': 'thaw only rev2'})
+        self.desk.catalog.restore({'expected_epoch': 4, 'version': 1})
+        snapshot = self.desk.catalog.read()
+        self.assertEqual(snapshot.rows['first']['revision'], 1)
+        self.assertTrue(snapshot.holds['first']['blocked'])
+
+    def test_hold_is_scoped_to_named_revision(self):
+        self.publish()
+        self.desk.catalog.hold({'expected_epoch': 1, 'key': 'first', 'revision': 2,
+                                'blocked': True, 'reason': 'unverified rev2'})
+        snapshot = self.desk.catalog.read()
+        self.assertNotIn('first', snapshot.holds)
+
+    def test_same_revision_thaw_is_applied_once(self):
+        self.publish()
+        self.desk.catalog.hold({'expected_epoch': 1, 'key': 'first', 'revision': 1,
+                                'blocked': True, 'reason': 'freeze'})
+        thaw = self.desk.catalog.hold({'expected_epoch': 2, 'key': 'first', 'revision': 1,
+                                       'blocked': False, 'reason': 'thaw'})
+        self.assertFalse(self.desk.catalog.read().holds['first']['blocked'])
+        with self.assertRaisesRegex(Conflict, 'STALE_HOLD'):
+            self.desk.catalog.hold({'expected_epoch': thaw['epoch'], 'key': 'first', 'revision': 1,
+                                    'blocked': False, 'reason': 'repeat'})
+
     def test_unknown_release_does_not_change_head(self):
         self.publish()
         with self.assertRaisesRegex(Missing, 'UNKNOWN_GENERATION'):

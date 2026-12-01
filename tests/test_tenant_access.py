@@ -39,6 +39,17 @@ class TestVisibility(Base):
         self.assertIsNone(eligible_revision(self.view, self.request, 'first', 2))
         self.assertEqual(eligible_revision(self.view, self.request, 'first', 1)['key'], 'first')
 
+    def test_rollback_keeps_frozen_revision_out_of_answer(self):
+        self.desk.catalog.hold({'expected_epoch': 1, 'key': 'first', 'revision': 1,
+                                'blocked': True, 'reason': 'desk verification'})
+        self.desk.catalog.promote({'expected_epoch': 2, 'records': [SAMPLE | {'revision': 2}]})
+        self.desk.catalog.hold({'expected_epoch': 3, 'key': 'first', 'revision': 2,
+                                'blocked': False, 'reason': 'thaw rev2 only'})
+        self.desk.catalog.restore({'expected_epoch': 4, 'version': 1})
+        answer = self.desk.find(QUERY | {'request_id': 'after-rollback'})
+        self.assertEqual(answer['version'], 1)
+        self.assertNotIn('first', [item['key'] for item in answer['items']])
+
     def test_explicit_denial_overrides_grant(self):  # TRAP-19
         row = self.view.rows['first'] | {'attributes': {'audience':'tenant'}}
         grants = [{'code':'tenant','decision':'include'},{'code':'tenant','decision':'exclude','roles':['desk']}]
